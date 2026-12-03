@@ -47,7 +47,7 @@ func EvalRunRoot() (string, error) {
 	return filepath.Join(state, "evals"), nil
 }
 
-// UsageLogDir holds optional ai-usage.jsonl telemetry.
+// UsageLogDir holds optional ai-usage.sqlite telemetry.
 func UsageLogDir() (string, error) {
 	state, err := StateDir()
 	if err != nil {
