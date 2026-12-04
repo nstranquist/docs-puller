@@ -555,6 +555,7 @@ type embedOpts struct {
 	out       string
 	source    string
 	model     string
+	endpoint  string
 	reembed   bool
 	migrate   bool
 	flatOnly  bool
@@ -570,14 +571,16 @@ type embedOpts struct {
 
 func cmdEmbed(args []string) {
 	o := embedOpts{
-		model:   searchruntime.DefaultEmbeddingModel,
-		maxCost: 5.0,
-		out:     defaultOpts().out,
+		model:    searchruntime.DefaultEmbeddingModel,
+		endpoint: strings.TrimSpace(os.Getenv(searchruntime.DefaultEmbeddingEndpointEnv)),
+		maxCost:  5.0,
+		out:      defaultOpts().out,
 	}
 	fs := flag.NewFlagSet("embed", flag.ExitOnError)
 	fs.StringVar(&o.out, "out", o.out, "output root dir")
 	fs.StringVar(&o.source, "source", "", "embed only this source (default: all)")
-	fs.StringVar(&o.model, "model", o.model, "embedding model (OpenAI text-embedding-3-small/large, or Voyage voyage-4-large/voyage-4/voyage-4-lite)")
+	fs.StringVar(&o.model, "model", o.model, "embedding model (OpenAI text-embedding-3-small/large, Voyage voyage-4-large/4/4-lite, or local bge-m3/nomic-embed-text)")
+	fs.StringVar(&o.endpoint, "embed-endpoint", o.endpoint, "optional OpenAI-compatible embeddings endpoint URL (or DOCS_PULLER_EMBED_ENDPOINT; loopback URLs like http://127.0.0.1:11434/v1/embeddings are keyless)")
 	fs.BoolVar(&o.reembed, "reembed", false, "ignore cache; re-embed every matched doc")
 	fs.BoolVar(&o.migrate, "migrate-legacy", false, "copy legacy embedding tables from search.db into embeddings.db without calling the API")
 	fs.BoolVar(&o.flatOnly, "write-flat-only", false, "rewrite the flat vector sidecar from cached embeddings only; no API calls")
@@ -599,9 +602,16 @@ func cmdEmbed(args []string) {
 		return
 	}
 
-	o.apiKey = searchruntime.ResolveEmbeddingAPIKeyForModel(o.model) // env, then optional secrets CLI
-	if o.apiKey == "" && !o.dryRun {
-		die(searchruntime.ProviderAPIKeyNotSetError(searchruntime.EmbeddingAPIKeyEnvForModel(o.model)))
+	var err error
+	o.endpoint, err = searchruntime.ValidateEmbeddingEndpoint(o.endpoint)
+	if err != nil {
+		die(err)
+	}
+	if !searchruntime.IsLoopbackEmbeddingEndpoint(o.endpoint) {
+		o.apiKey = searchruntime.ResolveEmbeddingAPIKeyForModel(o.model) // env, then optional secrets CLI
+		if o.apiKey == "" && !o.dryRun {
+			die(searchruntime.ProviderAPIKeyNotSetError(searchruntime.EmbeddingAPIKeyEnvForModel(o.model)))
+		}
 	}
 
 	if err := runEmbed(o); err != nil {
@@ -638,8 +648,16 @@ func runEmbedWriteFlatOnly(o embedOpts) error {
 }
 
 func runEmbed(o embedOpts) error {
-	if !searchruntime.IsKnownEmbeddingModel(o.model) {
+	var err error
+	o.endpoint, err = searchruntime.ValidateEmbeddingEndpoint(o.endpoint)
+	if err != nil {
+		return err
+	}
+	if !searchruntime.IsKnownEmbeddingModel(o.model) && !searchruntime.IsLoopbackEmbeddingEndpoint(o.endpoint) {
 		return searchruntime.EmbeddingUnknownModelError(o.model)
+	}
+	if searchruntime.IsLocalEmbeddingModel(o.model) && o.endpoint == "" && !o.dryRun {
+		return fmt.Errorf("local embedding model %q requires --embed-endpoint (or %s), e.g. http://127.0.0.1:11434/v1/embeddings", o.model, searchruntime.DefaultEmbeddingEndpointEnv)
 	}
 	if o.chunkSize > 0 {
 		return runEmbedChunked(o)
@@ -941,6 +959,7 @@ func embedBatchWithFallback(o embedOpts, batch []docToEmbed) ([]docToEmbed, [][]
 	return searchruntime.RunOpenAIEmbeddingBatchWithFallback(searchruntime.OpenAIEmbeddingBatchWithFallbackInput[docToEmbed]{
 		OpenAI: searchruntime.OpenAIEmbeddingBatchCallInput{
 			Model:     o.model,
+			Endpoint:  o.endpoint,
 			APIKey:    o.apiKey,
 			UserAgent: userAgent,
 			Do:        o.httpDo,
@@ -1216,6 +1235,7 @@ func embedBatchWithFallbackChunked(o embedOpts, batch []chunkedDoc) ([]chunkedDo
 	return searchruntime.RunOpenAIEmbeddingBatchWithFallback(searchruntime.OpenAIEmbeddingBatchWithFallbackInput[chunkedDoc]{
 		OpenAI: searchruntime.OpenAIEmbeddingBatchCallInput{
 			Model:     o.model,
+			Endpoint:  o.endpoint,
 			APIKey:    o.apiKey,
 			UserAgent: userAgent,
 			Do:        o.httpDo,
@@ -1316,13 +1336,21 @@ func applyHybridRetrieval(query string, bm25Hits []searchHit, o searchOpts) ([]s
 	if effectiveModel == "" {
 		effectiveModel = searchruntime.DefaultEmbeddingModel
 	}
-	keyEnv := searchruntime.EmbeddingAPIKeyEnvForModel(effectiveModel)
-	apiKey, err := searchruntime.ResolveProviderAPIKey(searchruntime.ProviderAPIKeyInput{
-		KeyEnv: keyEnv,
-		Getenv: os.Getenv,
-	})
+	endpoint, err := searchruntime.ValidateEmbeddingEndpoint(o.embedEndpoint)
 	if err != nil {
 		return bm25Hits, err
+	}
+	keyless := searchruntime.IsLoopbackEmbeddingEndpoint(endpoint)
+	keyEnv := searchruntime.EmbeddingAPIKeyEnvForModel(effectiveModel)
+	var apiKey string
+	if !keyless {
+		apiKey, err = searchruntime.ResolveProviderAPIKey(searchruntime.ProviderAPIKeyInput{
+			KeyEnv: keyEnv,
+			Getenv: os.Getenv,
+		})
+		if err != nil {
+			return bm25Hits, err
+		}
 	}
 	return searchruntime.RunHybridRetrieval(searchruntime.HybridRetrievalRunInput[*sql.DB]{
 		Query:                  query,
@@ -1332,6 +1360,7 @@ func applyHybridRetrieval(query string, bm25Hits []searchHit, o searchOpts) ([]s
 		DefaultModel:           searchruntime.DefaultEmbeddingModel,
 		APIKey:                 apiKey,
 		APIKeyEnv:              keyEnv,
+		AllowEmptyAPIKey:       keyless,
 		K:                      o.rerankK,
 		DefaultK:               searchruntime.DefaultRerankK,
 		DepthPenaltyPerSegment: searchruntime.DefaultHybridDepthPenaltyPerSegment,
@@ -1340,6 +1369,7 @@ func applyHybridRetrieval(query string, bm25Hits []searchHit, o searchOpts) ([]s
 			return generateHyDEDoc(query, o)
 		},
 		EmbedQuery: searchruntime.NewOpenAIEmbeddingQueryCall(searchruntime.OpenAIEmbeddingQueryCallInput{
+			Endpoint:  endpoint,
 			UserAgent: userAgent,
 			CallSite:  searchruntime.DefaultHybridRetrievalCallSite,
 			Record:    recordAIUsage,

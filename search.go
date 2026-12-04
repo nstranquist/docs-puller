@@ -107,6 +107,7 @@ type searchOpts struct {
 	rerankModelExplicit      bool
 	disableQueryShapeRouting bool
 	resolvedQueryShape       queryShape
+	embedEndpoint            string
 
 	versionPolicy *versionSearchPolicy
 }
@@ -788,7 +789,8 @@ func cmdSearch(args []string) {
 	fs.BoolVar(&o.strict, "strict", false, "with active profile: hard-filter to profile-matched docs only")
 	fs.BoolVar(&o.rerank, "rerank", false, "rerank BM25 top-K by embedding cosine similarity (requires `docs-puller embed` first)")
 	fs.IntVar(&o.rerankK, "rerank-k", searchruntime.DefaultRerankK, "with --rerank: BM25 candidate pool size before reranking")
-	fs.StringVar(&o.rerankModel, "rerank-model", searchruntime.DefaultEmbeddingModel, "with --rerank: embedding model (must match what `embed` used; supports OpenAI and Voyage 4 models)")
+	fs.StringVar(&o.rerankModel, "rerank-model", searchruntime.DefaultEmbeddingModel, "with --rerank: embedding model (must match what `embed` used; supports OpenAI, Voyage 4, and local models)")
+	fs.StringVar(&o.embedEndpoint, "embed-endpoint", strings.TrimSpace(os.Getenv(searchruntime.DefaultEmbeddingEndpointEnv)), "optional OpenAI-compatible embeddings endpoint URL for --rerank / --rerank-hybrid (or DOCS_PULLER_EMBED_ENDPOINT)")
 	fs.Float64Var(&o.rerankGate, "rerank-gate", 0, "with --rerank: skip rerank when BM25 top-1 score exceeds top-2 by this fraction (e.g. 0.10 = 10% confident-margin gating)")
 	fs.IntVar(&o.rerankChunkSize, "rerank-chunk-size", 0, "with --rerank: max-pool cosine over embedding_chunks at this chunk_size (must match `embed --chunk-size`). 0 = whole-doc rerank.")
 	fs.BoolVar(&o.rerankLLM, "rerank-llm", false, "use LLM-as-judge rerank (chat-completions cross-encoder) instead of embedding cosine. Implies --rerank.")
@@ -1069,24 +1071,34 @@ func applyRerank(query string, hits []searchHit, o searchOpts) ([]searchHit, err
 	if effectiveModel == "" {
 		effectiveModel = searchruntime.DefaultEmbeddingModel
 	}
-	keyEnv := searchruntime.EmbeddingAPIKeyEnvForModel(effectiveModel)
-	apiKey, err := searchruntime.ResolveProviderAPIKey(searchruntime.ProviderAPIKeyInput{
-		KeyEnv: keyEnv,
-		Getenv: os.Getenv,
-	})
+	endpoint, err := searchruntime.ValidateEmbeddingEndpoint(o.embedEndpoint)
 	if err != nil {
 		return nil, err
 	}
+	keyless := searchruntime.IsLoopbackEmbeddingEndpoint(endpoint)
+	keyEnv := searchruntime.EmbeddingAPIKeyEnvForModel(effectiveModel)
+	var apiKey string
+	if !keyless {
+		apiKey, err = searchruntime.ResolveProviderAPIKey(searchruntime.ProviderAPIKeyInput{
+			KeyEnv: keyEnv,
+			Getenv: os.Getenv,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	return searchruntime.RunEmbeddingRerank(searchruntime.EmbeddingRerankRunInput[*sql.DB]{
-		Query:        query,
-		Hits:         hits,
-		OutDir:       o.out,
-		Model:        effectiveModel,
-		DefaultModel: searchruntime.DefaultEmbeddingModel,
-		APIKey:       apiKey,
-		APIKeyEnv:    keyEnv,
-		ChunkSize:    o.rerankChunkSize,
+		Query:            query,
+		Hits:             hits,
+		OutDir:           o.out,
+		Model:            effectiveModel,
+		DefaultModel:     searchruntime.DefaultEmbeddingModel,
+		APIKey:           apiKey,
+		APIKeyEnv:        keyEnv,
+		AllowEmptyAPIKey: keyless,
+		ChunkSize:        o.rerankChunkSize,
 		EmbedQuery: searchruntime.NewOpenAIEmbeddingQueryCall(searchruntime.OpenAIEmbeddingQueryCallInput{
+			Endpoint:  endpoint,
 			UserAgent: userAgent,
 			CallSite:  searchruntime.DefaultEmbeddingRerankCallSite,
 			Record:    recordAIUsage,
@@ -1112,9 +1124,9 @@ func splitSearchArgs(args []string) (flags, query []string) {
 		"--intent": true, "-intent": true,
 		"--client": true, "-client": true,
 		"--run-context": true, "-run-context": true,
-		"--rerank-k": true, "--rerank-gate": true, "--rerank-model": true,
+		"--rerank-k": true, "--rerank-gate": true, "--rerank-model": true, "--embed-endpoint": true,
 		"--rerank-chunk-size": true, "--rerank-llm-model": true, "--rerank-llm-provider": true,
-		"-rerank-k": true, "-rerank-gate": true, "-rerank-model": true,
+		"-rerank-k": true, "-rerank-gate": true, "-rerank-model": true, "-embed-endpoint": true,
 		"-rerank-chunk-size": true, "-rerank-llm-model": true, "-rerank-llm-provider": true,
 	}
 	for i := 0; i < len(args); i++ {

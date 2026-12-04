@@ -14,7 +14,9 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	pathpkg "path"
@@ -765,6 +767,11 @@ const DefaultEmbeddingAPIKeyEnv = "OPENAI_API_KEY"
 // Voyage AI embedding paths.
 const DefaultVoyageEmbeddingAPIKeyEnv = "VOYAGE_API_KEY"
 
+// DefaultEmbeddingEndpointEnv is the optional environment variable overriding
+// the embeddings HTTP endpoint (for example a local loopback llama-server
+// exposing http://127.0.0.1:11434/v1/embeddings).
+const DefaultEmbeddingEndpointEnv = "DOCS_PULLER_EMBED_ENDPOINT"
+
 // DefaultOpenAIEmbeddingEndpoint is docs-puller's default OpenAI embeddings
 // HTTP endpoint.
 const DefaultOpenAIEmbeddingEndpoint = "https://api.openai.com/v1/embeddings"
@@ -786,6 +793,8 @@ const DefaultEmbeddingModel = "text-embedding-3-small"
 const DefaultRerankK = 10
 
 var embeddingUsagePricingUSDPer1M = map[string]float64{
+	"bge-m3":                 0.0,
+	"nomic-embed-text":       0.0,
 	"text-embedding-3-small": 0.02,
 	"text-embedding-3-large": 0.13,
 	"text-embedding-ada-002": 0.10,
@@ -831,6 +840,14 @@ const DefaultEmbeddingBatchMaxInputs = 2048
 // DefaultVoyageEmbeddingBatchMaxInputs is Voyage AI's per-request embedding
 // input array cap.
 const DefaultVoyageEmbeddingBatchMaxInputs = 128
+
+// DefaultLocalEmbeddingBatchTokenCap is the conservative per-request batch
+// token budget for local OpenAI-compatible embedding servers (e.g. llama-server).
+const DefaultLocalEmbeddingBatchTokenCap = 64000
+
+// DefaultLocalEmbeddingBatchMaxInputs is the conservative per-request input
+// array cap for local OpenAI-compatible embedding servers.
+const DefaultLocalEmbeddingBatchMaxInputs = 64
 
 // DefaultEmbeddingBatchCharsPerToken is the conservative batch-packing estimate
 // for code/JSON-heavy docs.
@@ -980,11 +997,68 @@ func IsVoyageEmbeddingModel(model string) bool {
 	return strings.HasPrefix(strings.TrimSpace(model), "voyage-")
 }
 
+// IsLocalEmbeddingModel reports whether model is a built-in self-hosted GGUF
+// embedding model name (priced at $0/1M and sized for local llama-server).
+func IsLocalEmbeddingModel(model string) bool {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "bge-m3", "nomic-embed-text":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLoopbackEmbeddingEndpoint reports whether endpoint targets localhost or a
+// loopback IP address (127.0.0.0/8 or ::1).
+func IsLoopbackEmbeddingEndpoint(endpoint string) bool {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+// ValidateEmbeddingEndpoint normalizes and validates an optional custom
+// embeddings endpoint override. Loopback endpoints may use http:// or https://
+// without an API key; non-loopback endpoints must use https://.
+func ValidateEmbeddingEndpoint(endpoint string) (string, error) {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", fmt.Errorf("invalid --embed-endpoint %q: must be an absolute URL (e.g. http://127.0.0.1:11434/v1/embeddings)", endpoint)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("invalid --embed-endpoint %q: unsupported scheme %q (use http for loopback or https)", endpoint, parsed.Scheme)
+	}
+	if scheme == "http" && !IsLoopbackEmbeddingEndpoint(trimmed) {
+		return "", fmt.Errorf("refusing insecure non-loopback http --embed-endpoint %q (use https:// or bind via a 127.0.0.1 tunnel)", endpoint)
+	}
+	return trimmed, nil
+}
+
 // EmbeddingProviderNameForModel returns the audit-log provider identifier for
 // the given embedding model.
 func EmbeddingProviderNameForModel(model string) string {
 	if IsVoyageEmbeddingModel(model) {
 		return "voyage"
+	}
+	if IsLocalEmbeddingModel(model) {
+		return "local"
 	}
 	return "openai"
 }
@@ -1095,6 +1169,9 @@ func PlanEmbeddingBatchAppendForModel(model string, batchLen, batchTokens, input
 	if IsVoyageEmbeddingModel(model) {
 		tokenCap = DefaultVoyageEmbeddingBatchTokenCap
 		maxInputs = DefaultVoyageEmbeddingBatchMaxInputs
+	} else if IsLocalEmbeddingModel(model) {
+		tokenCap = DefaultLocalEmbeddingBatchTokenCap
+		maxInputs = DefaultLocalEmbeddingBatchMaxInputs
 	}
 	flush := batchLen > 0 && (batchTokens+inputTokens > tokenCap || batchLen >= maxInputs)
 	return inputTokens, flush
@@ -1750,10 +1827,13 @@ func NewOpenAIEmbeddingRequest(endpoint string, body []byte) (*http.Request, err
 }
 
 // ApplyOpenAIEmbeddingRequestHeaders applies the stable OpenAI embeddings
-// request headers to a caller-owned HTTP request.
+// request headers to a caller-owned HTTP request. When apiKey is empty (for
+// example on a keyless loopback endpoint), the Authorization header is omitted.
 func ApplyOpenAIEmbeddingRequestHeaders(req *http.Request, apiKey, userAgent string) {
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if strings.TrimSpace(apiKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 	req.Header.Set("User-Agent", userAgent)
 }
 
@@ -1767,11 +1847,24 @@ func PrepareOpenAIEmbeddingRequest(model string, input []string, apiKey, userAge
 // provider endpoint for model (Voyage AI for voyage-* models, OpenAI otherwise)
 // and returns the reusable body bytes needed by retry attempts.
 func PrepareEmbeddingRequest(model string, input []string, inputType, apiKey, userAgent string) (*http.Request, []byte, error) {
+	return PrepareEmbeddingRequestWithEndpoint(model, input, inputType, "", apiKey, userAgent)
+}
+
+// PrepareEmbeddingRequestWithEndpoint builds an embeddings HTTP request routed
+// to endpoint when non-empty (falling back to EmbeddingEndpointForModel(model)).
+func PrepareEmbeddingRequestWithEndpoint(model string, input []string, inputType, endpoint, apiKey, userAgent string) (*http.Request, []byte, error) {
+	resolvedEndpoint, err := ValidateEmbeddingEndpoint(endpoint)
+	if err != nil {
+		return nil, nil, err
+	}
+	if resolvedEndpoint == "" {
+		resolvedEndpoint = EmbeddingEndpointForModel(model)
+	}
 	body, err := BuildEmbeddingRequestBody(model, input, inputType)
 	if err != nil {
 		return nil, nil, err
 	}
-	req, err := NewOpenAIEmbeddingRequest(EmbeddingEndpointForModel(model), body)
+	req, err := NewOpenAIEmbeddingRequest(resolvedEndpoint, body)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1944,7 +2037,13 @@ func RunOpenAIEmbeddingHTTP(model string, input []string, apiKey, userAgent stri
 // RunEmbeddingHTTP prepares and executes an embeddings HTTP call with an
 // explicit provider input_type ("document" or "query" for Voyage models).
 func RunEmbeddingHTTP(model string, input []string, inputType, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration)) (OpenAIEmbeddingSuccess, error) {
-	req, body, err := PrepareEmbeddingRequest(model, input, inputType, apiKey, userAgent)
+	return RunEmbeddingHTTPWithEndpoint(model, input, inputType, "", apiKey, userAgent, do, callSite, sleep)
+}
+
+// RunEmbeddingHTTPWithEndpoint prepares and executes an embeddings HTTP call
+// against an optional endpoint override.
+func RunEmbeddingHTTPWithEndpoint(model string, input []string, inputType, endpoint, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration)) (OpenAIEmbeddingSuccess, error) {
+	req, body, err := PrepareEmbeddingRequestWithEndpoint(model, input, inputType, endpoint, apiKey, userAgent)
 	if err != nil {
 		return OpenAIEmbeddingSuccess{}, err
 	}
@@ -1954,13 +2053,19 @@ func RunEmbeddingHTTP(model string, input []string, inputType, apiKey, userAgent
 // RunOpenAIEmbeddingVectors executes an embeddings call, records the optional
 // usage event through the caller-owned sink, and returns vectors.
 func RunOpenAIEmbeddingVectors(model string, input []string, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
-	return RunEmbeddingVectors(model, input, "document", apiKey, userAgent, do, callSite, sleep, record)
+	return RunEmbeddingVectorsWithEndpoint(model, input, "document", "", apiKey, userAgent, do, callSite, sleep, record)
 }
 
 // RunEmbeddingVectors executes an embeddings call with an explicit input_type,
 // records the optional usage event, and returns vectors.
 func RunEmbeddingVectors(model string, input []string, inputType, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
-	success, err := RunEmbeddingHTTP(model, input, inputType, apiKey, userAgent, do, callSite, sleep)
+	return RunEmbeddingVectorsWithEndpoint(model, input, inputType, "", apiKey, userAgent, do, callSite, sleep, record)
+}
+
+// RunEmbeddingVectorsWithEndpoint executes an embeddings call against an
+// optional endpoint override, records usage, and returns vectors.
+func RunEmbeddingVectorsWithEndpoint(model string, input []string, inputType, endpoint, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
+	success, err := RunEmbeddingHTTPWithEndpoint(model, input, inputType, endpoint, apiKey, userAgent, do, callSite, sleep)
 	if err != nil {
 		return nil, err
 	}
@@ -1971,13 +2076,19 @@ func RunEmbeddingVectors(model string, input []string, inputType, apiKey, userAg
 // RunOpenAIEmbeddingValidatedVectors executes an embeddings call and verifies
 // the provider returned one vector per input.
 func RunOpenAIEmbeddingValidatedVectors(model string, input []string, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
-	return RunEmbeddingValidatedVectors(model, input, "document", apiKey, userAgent, do, callSite, sleep, record)
+	return RunEmbeddingValidatedVectorsWithEndpoint(model, input, "document", "", apiKey, userAgent, do, callSite, sleep, record)
 }
 
 // RunEmbeddingValidatedVectors executes an embeddings call with an explicit
 // input_type and verifies the provider returned one vector per input.
 func RunEmbeddingValidatedVectors(model string, input []string, inputType, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
-	vectors, err := RunEmbeddingVectors(model, input, inputType, apiKey, userAgent, do, callSite, sleep, record)
+	return RunEmbeddingValidatedVectorsWithEndpoint(model, input, inputType, "", apiKey, userAgent, do, callSite, sleep, record)
+}
+
+// RunEmbeddingValidatedVectorsWithEndpoint executes an embeddings call against
+// an optional endpoint override and verifies one vector per input.
+func RunEmbeddingValidatedVectorsWithEndpoint(model string, input []string, inputType, endpoint, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
+	vectors, err := RunEmbeddingVectorsWithEndpoint(model, input, inputType, endpoint, apiKey, userAgent, do, callSite, sleep, record)
 	if err != nil {
 		return nil, err
 	}
@@ -1991,13 +2102,14 @@ func RunEmbeddingValidatedVectors(model string, input []string, inputType, apiKe
 // embeddings vector call and adapts usage events into the command usage log
 // writer shape.
 func RunOpenAIEmbeddingValidatedVectorsWithUsageLog(model string, input []string, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record UsageLogRecorder) ([][]float32, error) {
-	return RunEmbeddingValidatedVectors(model, input, "document", apiKey, userAgent, do, callSite, sleep, AdaptEmbeddingUsageLogRecorder(record))
+	return RunEmbeddingValidatedVectorsWithEndpoint(model, input, "document", "", apiKey, userAgent, do, callSite, sleep, AdaptEmbeddingUsageLogRecorder(record))
 }
 
-// OpenAIEmbeddingBatchCallInput captures the concrete OpenAI embedding provider
+// OpenAIEmbeddingBatchCallInput captures the concrete embedding provider
 // callback dependencies that command code injects into batch fallback runtime.
 type OpenAIEmbeddingBatchCallInput struct {
 	Model     string
+	Endpoint  string
 	APIKey    string
 	UserAgent string
 	Do        func(*http.Request) (*http.Response, error)
@@ -2010,7 +2122,7 @@ type OpenAIEmbeddingBatchCallInput struct {
 // RunEmbeddingBatchWithFallback.
 func NewOpenAIEmbeddingBatchCall(input OpenAIEmbeddingBatchCallInput) func([]string) ([][]float32, error) {
 	return func(texts []string) ([][]float32, error) {
-		return RunOpenAIEmbeddingValidatedVectorsWithUsageLog(input.Model, texts, input.APIKey, input.UserAgent, input.Do, input.CallSite, input.Sleep, input.Record)
+		return RunEmbeddingValidatedVectorsWithEndpoint(input.Model, texts, "document", input.Endpoint, input.APIKey, input.UserAgent, input.Do, input.CallSite, input.Sleep, AdaptEmbeddingUsageLogRecorder(input.Record))
 	}
 }
 
@@ -2039,6 +2151,7 @@ func RunOpenAIEmbeddingBatchWithFallback[T any](input OpenAIEmbeddingBatchWithFa
 // OpenAIEmbeddingQueryCallInput captures the concrete embedding provider
 // callback dependencies for query-embedding runtime paths.
 type OpenAIEmbeddingQueryCallInput struct {
+	Endpoint  string
 	UserAgent string
 	Do        func(*http.Request) (*http.Response, error)
 	CallSite  string
@@ -2052,7 +2165,7 @@ type OpenAIEmbeddingQueryCallInput struct {
 func NewOpenAIEmbeddingQueryCall(input OpenAIEmbeddingQueryCallInput) EmbedQueryCall {
 	return func(model, apiKey, query string) ([][]float32, error) {
 		queryModel := EmbeddingQueryModelForIndexModel(model)
-		return RunEmbeddingTextWithUsageLog(queryModel, query, "query", apiKey, input.UserAgent, input.Do, input.CallSite, input.Record)
+		return RunEmbeddingValidatedVectorsWithEndpoint(queryModel, []string{query}, "query", input.Endpoint, apiKey, input.UserAgent, input.Do, input.CallSite, nil, AdaptEmbeddingUsageLogRecorder(input.Record))
 	}
 }
 
@@ -2171,6 +2284,7 @@ type HybridRetrievalRunInput[Index EmbeddingRerankIndex] struct {
 	DefaultModel           string
 	APIKey                 string
 	APIKeyEnv              string
+	AllowEmptyAPIKey       bool
 	K                      int
 	DefaultK               int
 	DepthPenaltyPerSegment float32
@@ -2254,18 +2368,19 @@ type EmbedQueryCall func(model, apiKey, query string) ([][]float32, error)
 // EmbeddingRerankRunInput contains the provider/index callbacks needed to
 // rerank runtime hits by query embedding similarity.
 type EmbeddingRerankRunInput[Index EmbeddingRerankIndex] struct {
-	Query         string
-	Hits          []Hit
-	OutDir        string
-	Model         string
-	DefaultModel  string
-	APIKey        string
-	APIKeyEnv     string
-	ChunkSize     int
-	EmbedQuery    EmbedQueryCall
-	OpenIndex     func(outDir string) (Index, error)
-	RerankWhole   func(Index, []Hit, []float32) ([]Hit, error)
-	RerankChunked func(Index, []Hit, []float32, string, int) ([]Hit, error)
+	Query            string
+	Hits             []Hit
+	OutDir           string
+	Model            string
+	DefaultModel     string
+	APIKey           string
+	APIKeyEnv        string
+	AllowEmptyAPIKey bool
+	ChunkSize        int
+	EmbedQuery       EmbedQueryCall
+	OpenIndex        func(outDir string) (Index, error)
+	RerankWhole      func(Index, []Hit, []float32) ([]Hit, error)
+	RerankChunked    func(Index, []Hit, []float32, string, int) ([]Hit, error)
 }
 
 // HTTPDoer is the small HTTP client surface required by provider-backed
@@ -5056,7 +5171,7 @@ func RunHybridRetrieval[Index EmbeddingRerankIndex](input HybridRetrievalRunInpu
 	if apiKeyEnv == "" {
 		apiKeyEnv = "API key"
 	}
-	if input.APIKey == "" {
+	if !input.AllowEmptyAPIKey && input.APIKey == "" {
 		return input.BM25Hits, ProviderAPIKeyNotSetError(apiKeyEnv)
 	}
 	model := input.Model
@@ -5786,7 +5901,7 @@ func RunEmbeddingRerank[Index EmbeddingRerankIndex](input EmbeddingRerankRunInpu
 	if apiKeyEnv == "" {
 		apiKeyEnv = "API key"
 	}
-	if input.APIKey == "" {
+	if !input.AllowEmptyAPIKey && input.APIKey == "" {
 		return nil, ProviderAPIKeyNotSetError(apiKeyEnv)
 	}
 	model := input.Model

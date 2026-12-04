@@ -159,3 +159,38 @@ func TestVoyageBatchLimitsAndDetailErrorParsing(t *testing.T) {
 		t.Fatalf("expected Voyage batch token limit error to trigger split: %q", parsed.ProviderError)
 	}
 }
+
+func TestLocalLoopbackEmbeddingEndpointSecurityAndPricing(t *testing.T) {
+	for _, model := range []string{"bge-m3", "nomic-embed-text"} {
+		if !IsLocalEmbeddingModel(model) || !IsKnownEmbeddingModel(model) {
+			t.Fatalf("expected %q to be a known local embedding model", model)
+		}
+		if got := EmbeddingUsagePricing(model); got != 0 {
+			t.Fatalf("EmbeddingUsagePricing(%q) = %v, want 0", model, got)
+		}
+		if got := EmbeddingProviderNameForModel(model); got != "local" {
+			t.Fatalf("EmbeddingProviderNameForModel(%q) = %q, want local", model, got)
+		}
+	}
+
+	if got, err := ValidateEmbeddingEndpoint("http://127.0.0.1:11434/v1/embeddings"); err != nil || got != "http://127.0.0.1:11434/v1/embeddings" {
+		t.Fatalf("loopback endpoint failed: got=%q err=%v", got, err)
+	}
+	if !IsLoopbackEmbeddingEndpoint("http://127.0.0.1:11434/v1/embeddings") || !IsLoopbackEmbeddingEndpoint("http://localhost:8080/v1/embeddings") {
+		t.Fatal("expected 127.0.0.1 and localhost to be recognized as loopback")
+	}
+	if _, err := ValidateEmbeddingEndpoint("http://192.168.1.50:11434/v1/embeddings"); err == nil {
+		t.Fatal("expected non-loopback plaintext http endpoint to be rejected")
+	}
+	if _, err := ValidateEmbeddingEndpoint("https://embed.example.com/v1/embeddings"); err != nil {
+		t.Fatalf("https non-loopback endpoint should be accepted: %v", err)
+	}
+
+	req, _, err := PrepareEmbeddingRequestWithEndpoint("bge-m3", []string{"hello"}, "document", "http://127.0.0.1:11434/v1/embeddings", "", "docs-puller-test")
+	if err != nil {
+		t.Fatalf("PrepareEmbeddingRequestWithEndpoint: %v", err)
+	}
+	if got := req.Header.Get("Authorization"); got != "" {
+		t.Fatalf("keyless loopback request must omit Authorization header, got %q", got)
+	}
+}

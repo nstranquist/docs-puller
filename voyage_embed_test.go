@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -220,5 +221,94 @@ func TestRerankCandidatesForModelIsolatesModels(t *testing.T) {
 	}
 	if idx5 < 0 || idx4 < 0 || idx5 > idx4 {
 		t.Fatalf("expected voyage-4-large cosine to lift d5 above d4, got order=%#v", reranked)
+	}
+}
+
+func TestLocalLoopbackLlamaServerEmbedAndHybridRetrieval(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("VOYAGE_API_KEY", "")
+
+	outDir := t.TempDir()
+	srcDir := filepath.Join(outDir, "postgres")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "copy.md"), []byte("# COPY\n\nBulk-load rows quickly into Postgres tables."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "vacuum.md"), []byte("# VACUUM\n\nReclaims dead tuples in Postgres."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawAuthHeader bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			sawAuthHeader = true
+		}
+		var reqBody struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		data := make([]map[string]any, len(reqBody.Input))
+		for i, txt := range reqBody.Input {
+			vec := []float32{0, 1, 0, 0}
+			if strings.Contains(strings.ToLower(txt), "bulk") || strings.Contains(strings.ToLower(txt), "copy") {
+				vec = []float32{1, 0, 0, 0}
+			}
+			data[i] = map[string]any{"index": i, "embedding": vec}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"object": "list",
+			"model":  reqBody.Model,
+			"data":   data,
+			"usage":  map[string]int{"prompt_tokens": 20, "total_tokens": 20},
+		})
+	}))
+	defer srv.Close()
+
+	endpoint := srv.URL + "/v1/embeddings"
+	if err := runEmbed(embedOpts{
+		out:      outDir,
+		model:    "bge-m3",
+		endpoint: endpoint,
+		maxCost:  0,
+	}); err != nil {
+		t.Fatalf("runEmbed(bge-m3 local): %v", err)
+	}
+	if sawAuthHeader {
+		t.Fatal("expected keyless loopback embedding calls to omit Authorization header")
+	}
+
+	hits, err := applyHybridRetrieval("bulk load rows in postgres", nil, searchOpts{
+		out:           outDir,
+		rerankModel:   "bge-m3",
+		embedEndpoint: endpoint,
+		rerankK:       2,
+		rerankHyde:    false,
+	})
+	if err != nil {
+		t.Fatalf("applyHybridRetrieval(bge-m3 local): %v", err)
+	}
+	if len(hits) == 0 || hits[0].Path != "postgres/copy.md" {
+		t.Fatalf("expected postgres/copy.md as top local hybrid hit, got %#v", hits)
+	}
+
+	reranked, err := applyRerank("bulk load rows in postgres", []searchHit{
+		{Path: "postgres/vacuum.md"},
+		{Path: "postgres/copy.md"},
+	}, searchOpts{
+		out:           outDir,
+		rerankModel:   "bge-m3",
+		embedEndpoint: endpoint,
+	})
+	if err != nil {
+		t.Fatalf("applyRerank(bge-m3 local): %v", err)
+	}
+	if len(reranked) != 2 {
+		t.Fatalf("expected 2 reranked hits, got %d", len(reranked))
 	}
 }
