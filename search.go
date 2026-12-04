@@ -786,9 +786,9 @@ func cmdSearch(args []string) {
 	fs.StringVar(&o.flagProfile, "profile", "", "active profile name (overrides env / cwd auto-detect; see `docs-puller profile list`)")
 	fs.BoolVar(&o.noProfile, "no-profile", false, "ignore the active profile entirely (rank globally)")
 	fs.BoolVar(&o.strict, "strict", false, "with active profile: hard-filter to profile-matched docs only")
-	fs.BoolVar(&o.rerank, "rerank", false, "rerank BM25 top-K by OpenAI embedding cosine similarity (requires `docs-puller embed` first)")
+	fs.BoolVar(&o.rerank, "rerank", false, "rerank BM25 top-K by embedding cosine similarity (requires `docs-puller embed` first)")
 	fs.IntVar(&o.rerankK, "rerank-k", searchruntime.DefaultRerankK, "with --rerank: BM25 candidate pool size before reranking")
-	fs.StringVar(&o.rerankModel, "rerank-model", searchruntime.DefaultEmbeddingModel, "with --rerank: embedding model (must match what `embed` used)")
+	fs.StringVar(&o.rerankModel, "rerank-model", searchruntime.DefaultEmbeddingModel, "with --rerank: embedding model (must match what `embed` used; supports OpenAI and Voyage 4 models)")
 	fs.Float64Var(&o.rerankGate, "rerank-gate", 0, "with --rerank: skip rerank when BM25 top-1 score exceeds top-2 by this fraction (e.g. 0.10 = 10% confident-margin gating)")
 	fs.IntVar(&o.rerankChunkSize, "rerank-chunk-size", 0, "with --rerank: max-pool cosine over embedding_chunks at this chunk_size (must match `embed --chunk-size`). 0 = whole-doc rerank.")
 	fs.BoolVar(&o.rerankLLM, "rerank-llm", false, "use LLM-as-judge rerank (chat-completions cross-encoder) instead of embedding cosine. Implies --rerank.")
@@ -1065,8 +1065,13 @@ func runDispatchSearch(req dispatchSearchRequest) dispatchSearchResult {
 // prototype contract — measured against eval before deciding whether to
 // add Reciprocal Rank Fusion or score blending.
 func applyRerank(query string, hits []searchHit, o searchOpts) ([]searchHit, error) {
+	effectiveModel := o.rerankModel
+	if effectiveModel == "" {
+		effectiveModel = searchruntime.DefaultEmbeddingModel
+	}
+	keyEnv := searchruntime.EmbeddingAPIKeyEnvForModel(effectiveModel)
 	apiKey, err := searchruntime.ResolveProviderAPIKey(searchruntime.ProviderAPIKeyInput{
-		KeyEnv: searchruntime.DefaultEmbeddingAPIKeyEnv,
+		KeyEnv: keyEnv,
 		Getenv: os.Getenv,
 	})
 	if err != nil {
@@ -1076,18 +1081,20 @@ func applyRerank(query string, hits []searchHit, o searchOpts) ([]searchHit, err
 		Query:        query,
 		Hits:         hits,
 		OutDir:       o.out,
-		Model:        o.rerankModel,
+		Model:        effectiveModel,
 		DefaultModel: searchruntime.DefaultEmbeddingModel,
 		APIKey:       apiKey,
-		APIKeyEnv:    searchruntime.DefaultEmbeddingAPIKeyEnv,
+		APIKeyEnv:    keyEnv,
 		ChunkSize:    o.rerankChunkSize,
 		EmbedQuery: searchruntime.NewOpenAIEmbeddingQueryCall(searchruntime.OpenAIEmbeddingQueryCallInput{
 			UserAgent: userAgent,
 			CallSite:  searchruntime.DefaultEmbeddingRerankCallSite,
 			Record:    recordAIUsage,
 		}),
-		OpenIndex:     searchruntime.NewReadOnlyEmbeddingIndexOpenCall(openEmbeddingsDB),
-		RerankWhole:   searchruntime.NewEmbeddingRerankWholeCall(rerankCandidates),
+		OpenIndex: searchruntime.NewReadOnlyEmbeddingIndexOpenCall(openEmbeddingsDB),
+		RerankWhole: searchruntime.NewEmbeddingRerankWholeCall(func(db *sql.DB, hits []searchHit, queryVec []float32) ([]searchHit, error) {
+			return rerankCandidatesForModel(db, hits, queryVec, effectiveModel)
+		}),
 		RerankChunked: searchruntime.NewEmbeddingRerankChunkedCall(rerankCandidatesChunked),
 	})
 }

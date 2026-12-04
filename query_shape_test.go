@@ -52,6 +52,24 @@ func TestApplyQueryShapeRouting(t *testing.T) {
 	oldCheck := hasIndexedEmbeddingModelFn
 	t.Cleanup(func() { hasIndexedEmbeddingModelFn = oldCheck })
 
+	t.Run("natural_prefers_voyage_4_large_when_indexed", func(t *testing.T) {
+		hasIndexedEmbeddingModelFn = func(_, model string) bool {
+			return model == queryShapeVoyageLargeModel || model == queryShapeLargeEmbeddingModel
+		}
+		o := searchOpts{
+			out:         "/tmp/docs",
+			rerankLLM:   true,
+			rerankModel: searchruntime.DefaultEmbeddingModel,
+		}
+		routed, shape := applyQueryShapeRouting("How do I bulk-insert rows in Postgres?", o)
+		if shape != queryShapeNatural {
+			t.Fatalf("shape=%q want natural", shape)
+		}
+		if routed.rerankModel != queryShapeVoyageLargeModel {
+			t.Fatalf("rerankModel=%q want %q", routed.rerankModel, queryShapeVoyageLargeModel)
+		}
+	})
+
 	t.Run("natural_upgrades_to_large_when_indexed", func(t *testing.T) {
 		hasIndexedEmbeddingModelFn = func(_, model string) bool {
 			return model == queryShapeLargeEmbeddingModel

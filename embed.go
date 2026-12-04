@@ -577,7 +577,7 @@ func cmdEmbed(args []string) {
 	fs := flag.NewFlagSet("embed", flag.ExitOnError)
 	fs.StringVar(&o.out, "out", o.out, "output root dir")
 	fs.StringVar(&o.source, "source", "", "embed only this source (default: all)")
-	fs.StringVar(&o.model, "model", o.model, "OpenAI embedding model")
+	fs.StringVar(&o.model, "model", o.model, "embedding model (OpenAI text-embedding-3-small/large, or Voyage voyage-4-large/voyage-4/voyage-4-lite)")
 	fs.BoolVar(&o.reembed, "reembed", false, "ignore cache; re-embed every matched doc")
 	fs.BoolVar(&o.migrate, "migrate-legacy", false, "copy legacy embedding tables from search.db into embeddings.db without calling the API")
 	fs.BoolVar(&o.flatOnly, "write-flat-only", false, "rewrite the flat vector sidecar from cached embeddings only; no API calls")
@@ -599,9 +599,9 @@ func cmdEmbed(args []string) {
 		return
 	}
 
-	o.apiKey = searchruntime.ResolveEmbeddingAPIKey() // env, then optional secrets CLI
+	o.apiKey = searchruntime.ResolveEmbeddingAPIKeyForModel(o.model) // env, then optional secrets CLI
 	if o.apiKey == "" && !o.dryRun {
-		die(searchruntime.ProviderAPIKeyNotSetError(searchruntime.DefaultEmbeddingAPIKeyEnv))
+		die(searchruntime.ProviderAPIKeyNotSetError(searchruntime.EmbeddingAPIKeyEnvForModel(o.model)))
 	}
 
 	if err := runEmbed(o); err != nil {
@@ -695,7 +695,7 @@ func runEmbed(o embedOpts) error {
 
 	totalChars := 0
 	for _, d := range pending {
-		totalChars += searchruntime.ClampEmbeddingInputChars(len(d.embedText()))
+		totalChars += searchruntime.ClampEmbeddingInputCharsForModel(o.model, len(d.embedText()))
 	}
 	estTokens := searchruntime.EstimateEmbeddingTokensFromChars(totalChars)
 	estCost := searchruntime.EstimateEmbeddingUsageUSD(o.model, estTokens)
@@ -710,7 +710,7 @@ func runEmbed(o embedOpts) error {
 
 	start := time.Now()
 	stored, skippedOversize := 0, 0
-	for batch := range chunkBatches(pending) {
+	for batch := range chunkBatchesForModel(o.model, pending) {
 		kept, vecs, dropped, err := embedBatchWithFallback(o, batch)
 		if err != nil {
 			return searchruntime.EmbeddingBatchError(err)
@@ -924,7 +924,11 @@ func storeEmbeddings(db *sql.DB, docs []docToEmbed, vecs [][]float32, model stri
 // Greedy first-fit. Doesn't try to balance batch sizes — packs each batch
 // until the next doc would push it over a limit, then starts fresh.
 func chunkBatches(docs []docToEmbed) <-chan []docToEmbed {
-	return searchruntime.ChunkEmbeddingBatchItems(docs, func(d docToEmbed) int {
+	return chunkBatchesForModel("", docs)
+}
+
+func chunkBatchesForModel(model string, docs []docToEmbed) <-chan []docToEmbed {
+	return searchruntime.ChunkEmbeddingBatchItemsForModel(model, docs, func(d docToEmbed) int {
 		return len(d.embedText())
 	})
 }
@@ -995,16 +999,24 @@ func deserializeVec(b []byte) []float32 {
 // any embedded peer with a much worse BM25 rank — same graceful-degrade
 // shape as before.
 func rerankCandidates(db *sql.DB, hits []searchHit, queryVec []float32) ([]searchHit, error) {
+	return rerankCandidatesForModel(db, hits, queryVec, "")
+}
+
+func rerankCandidatesForModel(db *sql.DB, hits []searchHit, queryVec []float32, model string) ([]searchHit, error) {
 	if len(hits) == 0 || len(queryVec) == 0 {
 		return hits, nil
 	}
 	placeholders := make([]string, len(hits))
-	args := make([]interface{}, len(hits))
+	args := make([]interface{}, 0, len(hits)+1)
 	for i, h := range hits {
 		placeholders[i] = "?"
-		args[i] = h.Path
+		args = append(args, h.Path)
 	}
 	q := "SELECT path, vec FROM embeddings WHERE path IN (" + strings.Join(placeholders, ",") + ")"
+	if strings.TrimSpace(model) != "" {
+		q += " AND model = ?"
+		args = append(args, model)
+	}
 	rows, err := db.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -1136,7 +1148,7 @@ func runEmbedChunked(o embedOpts) error {
 
 	totalChars := 0
 	for _, p := range pending {
-		totalChars += searchruntime.ClampEmbeddingInputChars(len(p.text))
+		totalChars += searchruntime.ClampEmbeddingInputCharsForModel(o.model, len(p.text))
 	}
 	estTokens := searchruntime.EstimateEmbeddingTokensFromChars(totalChars)
 	estCost := searchruntime.EstimateEmbeddingUsageUSD(o.model, estTokens)
@@ -1151,7 +1163,7 @@ func runEmbedChunked(o embedOpts) error {
 
 	start := time.Now()
 	stored, skippedOversize := 0, 0
-	for batch := range chunkBatchesChunked(pending) {
+	for batch := range chunkBatchesChunkedForModel(o.model, pending) {
 		kept, vecs, dropped, err := embedBatchWithFallbackChunked(o, batch)
 		if err != nil {
 			return searchruntime.EmbeddingBatchError(err)
@@ -1191,7 +1203,11 @@ func loadChunkedCache(db *sql.DB, model string, chunkSize int) (map[chunkCacheKe
 }
 
 func chunkBatchesChunked(docs []chunkedDoc) <-chan []chunkedDoc {
-	return searchruntime.ChunkEmbeddingBatchItems(docs, func(d chunkedDoc) int {
+	return chunkBatchesChunkedForModel("", docs)
+}
+
+func chunkBatchesChunkedForModel(model string, docs []chunkedDoc) <-chan []chunkedDoc {
+	return searchruntime.ChunkEmbeddingBatchItemsForModel(model, docs, func(d chunkedDoc) int {
 		return len(d.text)
 	})
 }
@@ -1296,8 +1312,13 @@ func applyHybridRetrieval(query string, bm25Hits []searchHit, o searchOpts) ([]s
 	// cosines, drowned the depth-1 canonical). Mirrors the spirit of
 	// `searchDepthPenaltyPerSegment` in BM25 — slight preference for
 	// shallower paths when cosines are otherwise tied.
+	effectiveModel := o.rerankModel
+	if effectiveModel == "" {
+		effectiveModel = searchruntime.DefaultEmbeddingModel
+	}
+	keyEnv := searchruntime.EmbeddingAPIKeyEnvForModel(effectiveModel)
 	apiKey, err := searchruntime.ResolveProviderAPIKey(searchruntime.ProviderAPIKeyInput{
-		KeyEnv: searchruntime.DefaultEmbeddingAPIKeyEnv,
+		KeyEnv: keyEnv,
 		Getenv: os.Getenv,
 	})
 	if err != nil {
@@ -1307,10 +1328,10 @@ func applyHybridRetrieval(query string, bm25Hits []searchHit, o searchOpts) ([]s
 		Query:                  query,
 		BM25Hits:               bm25Hits,
 		OutDir:                 o.out,
-		Model:                  o.rerankModel,
+		Model:                  effectiveModel,
 		DefaultModel:           searchruntime.DefaultEmbeddingModel,
 		APIKey:                 apiKey,
-		APIKeyEnv:              searchruntime.DefaultEmbeddingAPIKeyEnv,
+		APIKeyEnv:              keyEnv,
 		K:                      o.rerankK,
 		DefaultK:               searchruntime.DefaultRerankK,
 		DepthPenaltyPerSegment: searchruntime.DefaultHybridDepthPenaltyPerSegment,

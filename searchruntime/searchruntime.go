@@ -706,6 +706,13 @@ type openAIEmbeddingRequest struct {
 	Model string   `json:"model"`
 }
 
+type voyageEmbeddingRequest struct {
+	Input           []string `json:"input"`
+	Model           string   `json:"model"`
+	InputType       string   `json:"input_type,omitempty"`
+	OutputDimension int      `json:"output_dimension,omitempty"`
+}
+
 // RerankProviderPolicyProvider is the provider metadata needed to resolve a
 // rerank request without importing the command's concrete provider registry.
 type RerankProviderPolicyProvider struct {
@@ -754,9 +761,22 @@ type ProviderAPIKeyInput struct {
 // OpenAI-backed embedding rerank and hybrid retrieval paths.
 const DefaultEmbeddingAPIKeyEnv = "OPENAI_API_KEY"
 
+// DefaultVoyageEmbeddingAPIKeyEnv is the API-key env var used by docs-puller's
+// Voyage AI embedding paths.
+const DefaultVoyageEmbeddingAPIKeyEnv = "VOYAGE_API_KEY"
+
 // DefaultOpenAIEmbeddingEndpoint is docs-puller's default OpenAI embeddings
 // HTTP endpoint.
 const DefaultOpenAIEmbeddingEndpoint = "https://api.openai.com/v1/embeddings"
+
+// DefaultVoyageEmbeddingEndpoint is docs-puller's default Voyage AI embeddings
+// HTTP endpoint.
+const DefaultVoyageEmbeddingEndpoint = "https://api.voyageai.com/v1/embeddings"
+
+// DefaultVoyageEmbeddingDim is the shared output dimension used across the
+// Voyage 4 embedding family so asymmetric retrieval (document indexing with
+// voyage-4-large and query embedding with voyage-4-lite) shares one vector space.
+const DefaultVoyageEmbeddingDim = 1024
 
 // DefaultEmbeddingModel is docs-puller's default OpenAI embedding model.
 const DefaultEmbeddingModel = "text-embedding-3-small"
@@ -769,6 +789,9 @@ var embeddingUsagePricingUSDPer1M = map[string]float64{
 	"text-embedding-3-small": 0.02,
 	"text-embedding-3-large": 0.13,
 	"text-embedding-ada-002": 0.10,
+	"voyage-4-lite":          0.02,
+	"voyage-4":               0.06,
+	"voyage-4-large":         0.12,
 }
 
 // DefaultEmbeddingInputMaxChars is docs-puller's conservative per-input
@@ -782,6 +805,10 @@ var embeddingUsagePricingUSDPer1M = map[string]float64{
 // docs-puller prepends the extracted title before embedding.
 const DefaultEmbeddingInputMaxChars = 16000
 
+// DefaultVoyageEmbeddingInputMaxChars is docs-puller's conservative per-input
+// character cap for Voyage 4 models (32k-token context window).
+const DefaultVoyageEmbeddingInputMaxChars = 64000
+
 // DefaultEmbeddingPreflightCharsPerToken is the conservative cost-estimate
 // ratio used before making embedding API calls.
 const DefaultEmbeddingPreflightCharsPerToken = 4
@@ -792,9 +819,18 @@ const DefaultEmbeddingPreflightCharsPerToken = 4
 // underbudget dense docs.
 const DefaultEmbeddingBatchTokenCap = 180000
 
+// DefaultVoyageEmbeddingBatchTokenCap is docs-puller's conservative per-request
+// batch token budget for Voyage 4 models (voyage-4-large caps at 120k tokens
+// per batch; 100k leaves headroom for dense code/JSON docs).
+const DefaultVoyageEmbeddingBatchTokenCap = 100000
+
 // DefaultEmbeddingBatchMaxInputs is OpenAI's per-request embedding input array
 // cap.
 const DefaultEmbeddingBatchMaxInputs = 2048
+
+// DefaultVoyageEmbeddingBatchMaxInputs is Voyage AI's per-request embedding
+// input array cap.
+const DefaultVoyageEmbeddingBatchMaxInputs = 128
 
 // DefaultEmbeddingBatchCharsPerToken is the conservative batch-packing estimate
 // for code/JSON-heavy docs.
@@ -938,14 +974,75 @@ func EstimateEmbeddingUsageUSD(model string, tokens int) float64 {
 	return dollars
 }
 
+// IsVoyageEmbeddingModel reports whether model routes to the Voyage AI
+// embeddings API.
+func IsVoyageEmbeddingModel(model string) bool {
+	return strings.HasPrefix(strings.TrimSpace(model), "voyage-")
+}
+
+// EmbeddingProviderNameForModel returns the audit-log provider identifier for
+// the given embedding model.
+func EmbeddingProviderNameForModel(model string) string {
+	if IsVoyageEmbeddingModel(model) {
+		return "voyage"
+	}
+	return "openai"
+}
+
+// EmbeddingAPIKeyEnvForModel returns the API-key environment variable name for
+// the given embedding model.
+func EmbeddingAPIKeyEnvForModel(model string) string {
+	if IsVoyageEmbeddingModel(model) {
+		return DefaultVoyageEmbeddingAPIKeyEnv
+	}
+	return DefaultEmbeddingAPIKeyEnv
+}
+
+// EmbeddingEndpointForModel returns the HTTP embeddings endpoint for model.
+func EmbeddingEndpointForModel(model string) string {
+	if IsVoyageEmbeddingModel(model) {
+		return DefaultVoyageEmbeddingEndpoint
+	}
+	return DefaultOpenAIEmbeddingEndpoint
+}
+
+// EmbeddingQueryModelForIndexModel returns the query-time embedding model to
+// pair with an indexed corpus model. Voyage 4 models share a unified vector
+// space, so queries against voyage-4-large or voyage-4 sidecars automatically
+// embed with voyage-4-lite for lower latency and cost.
+func EmbeddingQueryModelForIndexModel(indexModel string) string {
+	switch strings.TrimSpace(indexModel) {
+	case "voyage-4-large", "voyage-4":
+		return "voyage-4-lite"
+	default:
+		return indexModel
+	}
+}
+
+// EmbeddingInputMaxCharsForModel returns the conservative per-input character
+// cap for model.
+func EmbeddingInputMaxCharsForModel(model string) int {
+	if IsVoyageEmbeddingModel(model) {
+		return DefaultVoyageEmbeddingInputMaxChars
+	}
+	return DefaultEmbeddingInputMaxChars
+}
+
 // ClampEmbeddingInputChars applies docs-puller's per-input embedding character
 // cap to a measured input length.
 func ClampEmbeddingInputChars(chars int) int {
+	return ClampEmbeddingInputCharsForModel("", chars)
+}
+
+// ClampEmbeddingInputCharsForModel applies the model's per-input embedding
+// character cap to a measured input length.
+func ClampEmbeddingInputCharsForModel(model string, chars int) int {
 	if chars <= 0 {
 		return 0
 	}
-	if chars > DefaultEmbeddingInputMaxChars {
-		return DefaultEmbeddingInputMaxChars
+	limit := EmbeddingInputMaxCharsForModel(model)
+	if chars > limit {
+		return limit
 	}
 	return chars
 }
@@ -953,18 +1050,31 @@ func ClampEmbeddingInputChars(chars int) int {
 // TruncateEmbeddingInput applies docs-puller's per-input embedding character
 // cap to a concrete input string.
 func TruncateEmbeddingInput(text string) string {
-	if len(text) <= DefaultEmbeddingInputMaxChars {
+	return TruncateEmbeddingInputForModel("", text)
+}
+
+// TruncateEmbeddingInputForModel applies the model's per-input embedding
+// character cap to a concrete input string.
+func TruncateEmbeddingInputForModel(model, text string) string {
+	limit := EmbeddingInputMaxCharsForModel(model)
+	if len(text) <= limit {
 		return text
 	}
-	return text[:DefaultEmbeddingInputMaxChars]
+	return text[:limit]
 }
 
 // BuildTruncatedEmbeddingBatchInputs maps a command-owned batch into provider
 // input strings and applies the shared per-input character cap.
 func BuildTruncatedEmbeddingBatchInputs[T any](batch []T, text func(T) string) []string {
+	return BuildTruncatedEmbeddingBatchInputsForModel("", batch, text)
+}
+
+// BuildTruncatedEmbeddingBatchInputsForModel maps a command-owned batch into
+// provider input strings using the model's per-input character cap.
+func BuildTruncatedEmbeddingBatchInputsForModel[T any](model string, batch []T, text func(T) string) []string {
 	out := make([]string, len(batch))
 	for i, item := range batch {
-		out[i] = TruncateEmbeddingInput(text(item))
+		out[i] = TruncateEmbeddingInputForModel(model, text(item))
 	}
 	return out
 }
@@ -972,14 +1082,33 @@ func BuildTruncatedEmbeddingBatchInputs[T any](batch []T, text func(T) string) [
 // PlanEmbeddingBatchAppend estimates one embedding input's batch tokens and
 // reports whether adding it should flush the current batch first.
 func PlanEmbeddingBatchAppend(batchLen, batchTokens, inputChars int) (int, bool) {
-	inputTokens := EstimateEmbeddingBatchTokensFromChars(ClampEmbeddingInputChars(inputChars))
-	flush := batchLen > 0 && (batchTokens+inputTokens > DefaultEmbeddingBatchTokenCap || batchLen >= DefaultEmbeddingBatchMaxInputs)
+	return PlanEmbeddingBatchAppendForModel("", batchLen, batchTokens, inputChars)
+}
+
+// PlanEmbeddingBatchAppendForModel estimates one embedding input's batch tokens
+// and reports whether adding it should flush the current batch first using the
+// model's batch limits.
+func PlanEmbeddingBatchAppendForModel(model string, batchLen, batchTokens, inputChars int) (int, bool) {
+	inputTokens := EstimateEmbeddingBatchTokensFromChars(ClampEmbeddingInputCharsForModel(model, inputChars))
+	tokenCap := DefaultEmbeddingBatchTokenCap
+	maxInputs := DefaultEmbeddingBatchMaxInputs
+	if IsVoyageEmbeddingModel(model) {
+		tokenCap = DefaultVoyageEmbeddingBatchTokenCap
+		maxInputs = DefaultVoyageEmbeddingBatchMaxInputs
+	}
+	flush := batchLen > 0 && (batchTokens+inputTokens > tokenCap || batchLen >= maxInputs)
 	return inputTokens, flush
 }
 
 // ChunkEmbeddingBatchItems emits embedding request batches using docs-puller's
 // shared batch-token and input-count limits.
 func ChunkEmbeddingBatchItems[T any](items []T, inputChars func(T) int) <-chan []T {
+	return ChunkEmbeddingBatchItemsForModel("", items, inputChars)
+}
+
+// ChunkEmbeddingBatchItemsForModel emits embedding request batches using the
+// model's batch-token and input-count limits.
+func ChunkEmbeddingBatchItemsForModel[T any](model string, items []T, inputChars func(T) int) <-chan []T {
 	out := make(chan []T)
 	go func() {
 		defer close(out)
@@ -994,7 +1123,7 @@ func ChunkEmbeddingBatchItems[T any](items []T, inputChars func(T) int) <-chan [
 			batchTokens = 0
 		}
 		for _, item := range items {
-			itemTokens, shouldFlush := PlanEmbeddingBatchAppend(len(batch), batchTokens, inputChars(item))
+			itemTokens, shouldFlush := PlanEmbeddingBatchAppendForModel(model, len(batch), batchTokens, inputChars(item))
 			if shouldFlush {
 				flush()
 			}
@@ -1021,6 +1150,7 @@ func MergeEmbeddingSplitResults[T any](baseDropped int, leftItems []T, leftVecs 
 // EmbeddingBatchWithFallbackInput captures the caller-owned pieces needed to
 // embed one batch while runtime owns split/drop retry orchestration.
 type EmbeddingBatchWithFallbackInput[T any] struct {
+	Model  string
 	Batch  []T
 	Text   func(T) string
 	Embed  func([]string) ([][]float32, error)
@@ -1043,7 +1173,7 @@ func RunEmbeddingBatchWithFallback[T any](input EmbeddingBatchWithFallbackInput[
 func runEmbeddingBatchWithFallback[T any](input EmbeddingBatchWithFallbackInput[T], batch []T) ([]T, [][]float32, int, error) {
 	dropped := 0
 	for {
-		texts := BuildTruncatedEmbeddingBatchInputs(batch, input.Text)
+		texts := BuildTruncatedEmbeddingBatchInputsForModel(input.Model, batch, input.Text)
 		vecs, err := input.Embed(texts)
 		if err == nil {
 			return batch, vecs, dropped, nil
@@ -1238,9 +1368,11 @@ func IsEmbeddingBatchTokenLimitError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "max tokens") ||
+		strings.Contains(msg, "max allowed tokens") ||
 		strings.Contains(msg, "maximum context") ||
 		strings.Contains(msg, "too many tokens") ||
-		strings.Contains(msg, "requested") && strings.Contains(msg, "tokens")
+		(strings.Contains(msg, "batch") && strings.Contains(msg, "tokens")) ||
+		(strings.Contains(msg, "requested") && strings.Contains(msg, "tokens"))
 }
 
 // EmbeddingBatchSplitPoint returns the midpoint used when retrying an embedding
@@ -1595,6 +1727,21 @@ func BuildOpenAIEmbeddingRequestBody(model string, input []string) ([]byte, erro
 	return json.Marshal(openAIEmbeddingRequest{Input: input, Model: model})
 }
 
+// BuildEmbeddingRequestBody builds the provider-appropriate embeddings JSON
+// payload. Voyage 4 models include input_type ("document" or "query") and
+// output_dimension=1024; OpenAI models keep the standard OpenAI schema.
+func BuildEmbeddingRequestBody(model string, input []string, inputType string) ([]byte, error) {
+	if IsVoyageEmbeddingModel(model) {
+		return json.Marshal(voyageEmbeddingRequest{
+			Input:           input,
+			Model:           model,
+			InputType:       strings.TrimSpace(inputType),
+			OutputDimension: DefaultVoyageEmbeddingDim,
+		})
+	}
+	return BuildOpenAIEmbeddingRequestBody(model, input)
+}
+
 // NewOpenAIEmbeddingRequest builds a caller-owned OpenAI embeddings HTTP
 // request. Callers still own endpoint selection, headers, retry, and response
 // handling.
@@ -1613,11 +1760,18 @@ func ApplyOpenAIEmbeddingRequestHeaders(req *http.Request, apiKey, userAgent str
 // PrepareOpenAIEmbeddingRequest builds the default OpenAI embeddings request
 // and returns the reusable body bytes needed by retry attempts.
 func PrepareOpenAIEmbeddingRequest(model string, input []string, apiKey, userAgent string) (*http.Request, []byte, error) {
-	body, err := BuildOpenAIEmbeddingRequestBody(model, input)
+	return PrepareEmbeddingRequest(model, input, "document", apiKey, userAgent)
+}
+
+// PrepareEmbeddingRequest builds an embeddings HTTP request routed to the
+// provider endpoint for model (Voyage AI for voyage-* models, OpenAI otherwise)
+// and returns the reusable body bytes needed by retry attempts.
+func PrepareEmbeddingRequest(model string, input []string, inputType, apiKey, userAgent string) (*http.Request, []byte, error) {
+	body, err := BuildEmbeddingRequestBody(model, input, inputType)
 	if err != nil {
 		return nil, nil, err
 	}
-	req, err := NewOpenAIEmbeddingRequest(DefaultOpenAIEmbeddingEndpoint, body)
+	req, err := NewOpenAIEmbeddingRequest(EmbeddingEndpointForModel(model), body)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1659,12 +1813,16 @@ func ParseOpenAIEmbeddingResponse(raw []byte) (OpenAIEmbeddingResponse, error) {
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error,omitempty"`
+		Detail string `json:"detail,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return OpenAIEmbeddingResponse{}, OpenAIEmbeddingResponseParseError(err)
 	}
-	if parsed.Error != nil {
+	if parsed.Error != nil && parsed.Error.Message != "" {
 		return OpenAIEmbeddingResponse{ProviderError: parsed.Error.Message}, nil
+	}
+	if parsed.Detail != "" {
+		return OpenAIEmbeddingResponse{ProviderError: parsed.Detail}, nil
 	}
 	out := OpenAIEmbeddingResponse{
 		Vectors: make([]EmbeddingVectorResult, len(parsed.Data)),
@@ -1699,7 +1857,7 @@ func BuildOpenAIEmbeddingSuccess(parsed OpenAIEmbeddingResponse, model, callSite
 	}
 	if parsed.Usage.Present {
 		out.UsageEvent = BuildEmbeddingUsageEvent(EmbeddingUsageEventInput{
-			ProviderName: "openai",
+			ProviderName: EmbeddingProviderNameForModel(model),
 			Model:        model,
 			CallSite:     callSite,
 			PromptTokens: parsed.Usage.PromptTokens,
@@ -1776,21 +1934,33 @@ func RunOpenAIEmbeddingHTTPAttempts(req *http.Request, body []byte, do func(*htt
 	return OpenAIEmbeddingSuccess{}, lastErr
 }
 
-// RunOpenAIEmbeddingHTTP prepares and executes an OpenAI embeddings HTTP call.
-// The caller still owns the concrete HTTP transport, sleep function, and usage
-// sink.
+// RunOpenAIEmbeddingHTTP prepares and executes an embeddings HTTP call for
+// document indexing. The caller still owns the concrete HTTP transport, sleep
+// function, and usage sink.
 func RunOpenAIEmbeddingHTTP(model string, input []string, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration)) (OpenAIEmbeddingSuccess, error) {
-	req, body, err := PrepareOpenAIEmbeddingRequest(model, input, apiKey, userAgent)
+	return RunEmbeddingHTTP(model, input, "document", apiKey, userAgent, do, callSite, sleep)
+}
+
+// RunEmbeddingHTTP prepares and executes an embeddings HTTP call with an
+// explicit provider input_type ("document" or "query" for Voyage models).
+func RunEmbeddingHTTP(model string, input []string, inputType, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration)) (OpenAIEmbeddingSuccess, error) {
+	req, body, err := PrepareEmbeddingRequest(model, input, inputType, apiKey, userAgent)
 	if err != nil {
 		return OpenAIEmbeddingSuccess{}, err
 	}
 	return RunOpenAIEmbeddingHTTPAttempts(req, body, do, model, callSite, sleep)
 }
 
-// RunOpenAIEmbeddingVectors executes an OpenAI embeddings call, records the
-// optional usage event through the caller-owned sink, and returns vectors.
+// RunOpenAIEmbeddingVectors executes an embeddings call, records the optional
+// usage event through the caller-owned sink, and returns vectors.
 func RunOpenAIEmbeddingVectors(model string, input []string, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
-	success, err := RunOpenAIEmbeddingHTTP(model, input, apiKey, userAgent, do, callSite, sleep)
+	return RunEmbeddingVectors(model, input, "document", apiKey, userAgent, do, callSite, sleep, record)
+}
+
+// RunEmbeddingVectors executes an embeddings call with an explicit input_type,
+// records the optional usage event, and returns vectors.
+func RunEmbeddingVectors(model string, input []string, inputType, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
+	success, err := RunEmbeddingHTTP(model, input, inputType, apiKey, userAgent, do, callSite, sleep)
 	if err != nil {
 		return nil, err
 	}
@@ -1798,10 +1968,16 @@ func RunOpenAIEmbeddingVectors(model string, input []string, apiKey, userAgent s
 	return success.Vectors, nil
 }
 
-// RunOpenAIEmbeddingValidatedVectors executes an OpenAI embeddings call and
-// verifies the provider returned one vector per input.
+// RunOpenAIEmbeddingValidatedVectors executes an embeddings call and verifies
+// the provider returned one vector per input.
 func RunOpenAIEmbeddingValidatedVectors(model string, input []string, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
-	vectors, err := RunOpenAIEmbeddingVectors(model, input, apiKey, userAgent, do, callSite, sleep, record)
+	return RunEmbeddingValidatedVectors(model, input, "document", apiKey, userAgent, do, callSite, sleep, record)
+}
+
+// RunEmbeddingValidatedVectors executes an embeddings call with an explicit
+// input_type and verifies the provider returned one vector per input.
+func RunEmbeddingValidatedVectors(model string, input []string, inputType, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record EmbeddingUsageRecorder) ([][]float32, error) {
+	vectors, err := RunEmbeddingVectors(model, input, inputType, apiKey, userAgent, do, callSite, sleep, record)
 	if err != nil {
 		return nil, err
 	}
@@ -1811,11 +1987,11 @@ func RunOpenAIEmbeddingValidatedVectors(model string, input []string, apiKey, us
 	return vectors, nil
 }
 
-// RunOpenAIEmbeddingValidatedVectorsWithUsageLog executes a validated OpenAI
+// RunOpenAIEmbeddingValidatedVectorsWithUsageLog executes a validated
 // embeddings vector call and adapts usage events into the command usage log
 // writer shape.
 func RunOpenAIEmbeddingValidatedVectorsWithUsageLog(model string, input []string, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, sleep func(time.Duration), record UsageLogRecorder) ([][]float32, error) {
-	return RunOpenAIEmbeddingValidatedVectors(model, input, apiKey, userAgent, do, callSite, sleep, AdaptEmbeddingUsageLogRecorder(record))
+	return RunEmbeddingValidatedVectors(model, input, "document", apiKey, userAgent, do, callSite, sleep, AdaptEmbeddingUsageLogRecorder(record))
 }
 
 // OpenAIEmbeddingBatchCallInput captures the concrete OpenAI embedding provider
@@ -1847,11 +2023,12 @@ type OpenAIEmbeddingBatchWithFallbackInput[T any] struct {
 	OnDrop func(T)
 }
 
-// RunOpenAIEmbeddingBatchWithFallback builds the OpenAI batch provider callback
+// RunOpenAIEmbeddingBatchWithFallback builds the batch provider callback
 // and runs the runtime fallback loop for oversized inputs.
 func RunOpenAIEmbeddingBatchWithFallback[T any](input OpenAIEmbeddingBatchWithFallbackInput[T]) ([]T, [][]float32, int, error) {
 	embed := NewOpenAIEmbeddingBatchCall(input.OpenAI)
 	return RunEmbeddingBatchWithFallback(EmbeddingBatchWithFallbackInput[T]{
+		Model:  input.OpenAI.Model,
 		Batch:  input.Batch,
 		Text:   input.Text,
 		Embed:  embed,
@@ -1859,7 +2036,7 @@ func RunOpenAIEmbeddingBatchWithFallback[T any](input OpenAIEmbeddingBatchWithFa
 	})
 }
 
-// OpenAIEmbeddingQueryCallInput captures the concrete OpenAI embedding provider
+// OpenAIEmbeddingQueryCallInput captures the concrete embedding provider
 // callback dependencies for query-embedding runtime paths.
 type OpenAIEmbeddingQueryCallInput struct {
 	UserAgent string
@@ -1869,18 +2046,26 @@ type OpenAIEmbeddingQueryCallInput struct {
 }
 
 // NewOpenAIEmbeddingQueryCall builds the EmbedQueryCall shape consumed by
-// RunEmbeddingRerank and RunHybridRetrieval.
+// RunEmbeddingRerank and RunHybridRetrieval. For Voyage 4 indexed models,
+// queries automatically route through EmbeddingQueryModelForIndexModel with
+// input_type="query" to take advantage of Voyage 4's shared vector space.
 func NewOpenAIEmbeddingQueryCall(input OpenAIEmbeddingQueryCallInput) EmbedQueryCall {
 	return func(model, apiKey, query string) ([][]float32, error) {
-		return RunOpenAIEmbeddingTextWithUsageLog(model, query, apiKey, input.UserAgent, input.Do, input.CallSite, input.Record)
+		queryModel := EmbeddingQueryModelForIndexModel(model)
+		return RunEmbeddingTextWithUsageLog(queryModel, query, "query", apiKey, input.UserAgent, input.Do, input.CallSite, input.Record)
 	}
 }
 
-// RunOpenAIEmbeddingTextWithUsageLog executes a validated OpenAI embeddings
-// call for one text input. Search query-embedding paths use this wrapper so
-// they do not route through the command-owned batch embedding shim.
+// RunOpenAIEmbeddingTextWithUsageLog executes a validated embeddings call for
+// one text input using input_type="query" when targeting Voyage models.
 func RunOpenAIEmbeddingTextWithUsageLog(model, text, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, record UsageLogRecorder) ([][]float32, error) {
-	return RunOpenAIEmbeddingValidatedVectorsWithUsageLog(model, []string{text}, apiKey, userAgent, do, callSite, nil, record)
+	return RunEmbeddingTextWithUsageLog(model, text, "query", apiKey, userAgent, do, callSite, record)
+}
+
+// RunEmbeddingTextWithUsageLog executes a validated embeddings call for one
+// text input with an explicit input_type ("query" or "document").
+func RunEmbeddingTextWithUsageLog(model, text, inputType, apiKey, userAgent string, do func(*http.Request) (*http.Response, error), callSite string, record UsageLogRecorder) ([][]float32, error) {
+	return RunEmbeddingValidatedVectors(model, []string{text}, inputType, apiKey, userAgent, do, callSite, nil, AdaptEmbeddingUsageLogRecorder(record))
 }
 
 // EmitOpenAIEmbeddingUsageEvent forwards the optional usage event produced from
@@ -5116,13 +5301,21 @@ func SecretViaNdev(name string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// ResolveEmbeddingAPIKey returns the embedding-provider key from the
-// environment, falling back to SecretViaNdev when set.
+// ResolveEmbeddingAPIKey returns the default OpenAI embedding-provider key from
+// the environment, falling back to SecretViaNdev when set.
 func ResolveEmbeddingAPIKey() string {
-	if v := strings.TrimSpace(os.Getenv(DefaultEmbeddingAPIKeyEnv)); v != "" {
+	return ResolveEmbeddingAPIKeyForModel(DefaultEmbeddingModel)
+}
+
+// ResolveEmbeddingAPIKeyForModel returns the embedding-provider API key for
+// model (VOYAGE_API_KEY for Voyage models, OPENAI_API_KEY otherwise) from the
+// environment, falling back to SecretViaNdev when set.
+func ResolveEmbeddingAPIKeyForModel(model string) string {
+	keyEnv := EmbeddingAPIKeyEnvForModel(model)
+	if v := strings.TrimSpace(os.Getenv(keyEnv)); v != "" {
 		return v
 	}
-	return SecretViaNdev(DefaultEmbeddingAPIKeyEnv)
+	return SecretViaNdev(keyEnv)
 }
 
 // ResolveProviderAPIKey applies docs-puller's provider key policy while the

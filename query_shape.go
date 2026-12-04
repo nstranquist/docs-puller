@@ -16,7 +16,17 @@ const (
 	queryShapeMixed      queryShape = "mixed"
 
 	queryShapeLargeEmbeddingModel = "text-embedding-3-large"
+	queryShapeVoyageLargeModel    = "voyage-4-large"
+	queryShapeVoyageStandardModel = "voyage-4"
+	queryShapeVoyageLiteModel     = "voyage-4-lite"
 )
+
+var queryShapePreferredNaturalModels = []string{
+	queryShapeVoyageLargeModel,
+	queryShapeLargeEmbeddingModel,
+	queryShapeVoyageStandardModel,
+	queryShapeVoyageLiteModel,
+}
 
 var queryShapeStopwords = map[string]struct{}{
 	"a": {}, "an": {}, "are": {}, "between": {}, "can": {}, "do": {}, "does": {},
@@ -124,9 +134,15 @@ func applyQueryShapeRouting(query string, o searchOpts) (searchOpts, queryShape)
 			o.rerankModel = searchruntime.DefaultEmbeddingModel
 		}
 	case queryShapeNatural, queryShapeMixed:
-		if hasIndexedEmbeddingModelFn(o.out, queryShapeLargeEmbeddingModel) {
-			o.rerankModel = queryShapeLargeEmbeddingModel
-		} else if o.rerankModel == "" {
+		upgraded := false
+		for _, candidate := range queryShapePreferredNaturalModels {
+			if hasIndexedEmbeddingModelFn(o.out, candidate) {
+				o.rerankModel = candidate
+				upgraded = true
+				break
+			}
+		}
+		if !upgraded && o.rerankModel == "" {
 			o.rerankModel = searchruntime.DefaultEmbeddingModel
 		}
 	}

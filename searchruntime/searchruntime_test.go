@@ -4544,13 +4544,13 @@ func TestEmbeddingUsagePricingAndEvent(t *testing.T) {
 	if IsKnownEmbeddingModel("unknown") {
 		t.Fatal("unknown embedding model should not be known")
 	}
-	if got, want := strings.Join(KnownEmbeddingModels(), ","), "text-embedding-3-large,text-embedding-3-small,text-embedding-ada-002"; got != want {
+	if got, want := strings.Join(KnownEmbeddingModels(), ","), "text-embedding-3-large,text-embedding-3-small,text-embedding-ada-002,voyage-4,voyage-4-large,voyage-4-lite"; got != want {
 		t.Fatalf("known embedding models = %q, want %q", got, want)
 	}
 	if got := EstimateEmbeddingUsageUSD("text-embedding-3-large", 1000); got < 0.000129 || got > 0.000131 {
 		t.Fatalf("embedding dollars = %.6f, want 0.00013", got)
 	}
-	if got, want := EmbeddingUnknownModelError("custom-embedding").Error(), `unknown model "custom-embedding" (known: [text-embedding-3-large text-embedding-3-small text-embedding-ada-002])`; got != want {
+	if got, want := EmbeddingUnknownModelError("custom-embedding").Error(), `unknown model "custom-embedding" (known: [text-embedding-3-large text-embedding-3-small text-embedding-ada-002 voyage-4 voyage-4-large voyage-4-lite])`; got != want {
 		t.Fatalf("unknown model error = %q, want %q", got, want)
 	}
 	if got, want := EmbeddingSourceNotFoundError("supabase", "/tmp/docs").Error(), `source "supabase" not found under /tmp/docs`; got != want {
