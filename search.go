@@ -100,6 +100,14 @@ type searchOpts struct {
 	// ~500-1000ms) but improves Hit@N on NL queries. See rerank_hyde.go.
 	rerankHyde bool
 
+	// Query-shape routing: zero-cost heuristic classifier
+	// (identifier | natural | mixed) that routes natural-language rerank
+	// queries to text-embedding-3-large when indexed locally while keeping
+	// identifier queries on text-embedding-3-small.
+	rerankModelExplicit      bool
+	disableQueryShapeRouting bool
+	resolvedQueryShape       queryShape
+
 	versionPolicy *versionSearchPolicy
 }
 
@@ -788,7 +796,15 @@ func cmdSearch(args []string) {
 	fs.StringVar(&o.rerankLLMProvider, "rerank-llm-provider", searchruntime.DefaultRerankProvider, "with --rerank-llm: provider routing the rerank call (openai|xai|gemini|cohere|tei). cohere is a hosted trained reranker; tei is a local trained reranker (text-embeddings-router on localhost:8080); others use chat-completions. Each provider reads its own *_API_KEY env var (tei is keyless).")
 	fs.BoolVar(&o.rerankHybrid, "rerank-hybrid", true, "expand the BM25 candidate pool with whole-doc embedding cosine top-K before reranking. Default ON since 2026-05-04 (Hit@1 +3pp, Hit@5 +5.6pp, MRR +0.041 vs BM25-only first stage); requires `embed` to have run. Pass --rerank-hybrid=false to disable for latency-sensitive runs.")
 	fs.BoolVar(&o.rerankHyde, "rerank-hyde", true, "use HyDE (Hypothetical Document Embedding) for the hybrid first-stage. LLM (gpt-4.1-mini) generates a hypothetical canonical doc; its embedding is used for cosine retrieval instead of the raw query embedding. Default ON since 2026-05-04: +3.6pp Hit@5 on identifier queries, +13.3pp Hit@5 on NL queries. Adds ~$0.0001 + ~500-1000ms per query. Requires --rerank-hybrid; ignored otherwise. Pass --rerank-hyde=false to disable for latency-sensitive runs.")
+	queryShapeRouting := true
+	fs.BoolVar(&queryShapeRouting, "query-shape-routing", true, "route rerank/hybrid queries by heuristic shape (identifier keeps small model; natural/mixed upgrades to text-embedding-3-large when indexed locally). Ignored when --rerank-model is explicitly set.")
 	fs.Parse(flagArgs)
+	o.disableQueryShapeRouting = !queryShapeRouting
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "rerank-model" {
+			o.rerankModelExplicit = true
+		}
+	})
 	// --compact is a preset that pins the knobs to small values.
 	compactPreset := searchruntime.PlanCompactOutputPreset(searchruntime.CompactOutputPresetOptions{
 		Compact:            o.compact,
@@ -896,6 +912,7 @@ func runDispatchSearch(req dispatchSearchRequest) dispatchSearchResult {
 	query := req.Query
 	o := req.Opts
 	sharedIdx := req.SharedIdx
+	o, _ = applyQueryShapeRouting(query, o)
 	if o.versionPolicy == nil {
 		resolveSearchVersionPolicy(query, &o)
 	}
