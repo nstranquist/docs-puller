@@ -77,9 +77,9 @@
   },
   "devDependencies": {
     "@types/node": "^20",
-    "@types/vscode": "^1.85.0",
-    "@vscode/vsce": "4.1.0",
-    "prettier": "3.9.6",
+    "@types/vscode": "^1.146.0",
+    "@vscode/vsce": "4.1.1",
+    "prettier": "3.10.1",
     "typescript": "^5.4.0"
   }
 }
